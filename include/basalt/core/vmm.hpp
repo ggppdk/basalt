@@ -45,7 +45,10 @@ bool host_mappable(int dev);
 /// the RAM copy's device aliases on their own cards, and a host VMM range mapped into an extra card pressures that
 /// card's residency for no reader (ram_load.cpp, min_mapped_vram).
 /// Returns the padded mapping size for free_host; no portable registration is involved.
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true, const std::vector<int>* devices = nullptr);
+/// With all_devices false, peer selects one additional reader. `driver_error` receives the driver's code on failure,
+/// and readers receives the granted CUDA device IDs.
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true, const std::vector<int>* devices = nullptr,
+                    int* driver_error = nullptr, int peer = -1, std::vector<int>* readers = nullptr);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
 /// default); null on failure.

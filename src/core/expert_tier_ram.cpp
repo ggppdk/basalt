@@ -4,6 +4,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -210,14 +211,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
-    ram_allocations_.resize((size_t) n_layers_);
+    std::vector<uint64_t> spans((size_t) n_layers_, 0);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
+        spans[(size_t) l] = ram_compact_[(size_t) l]
+                                ? ram_compact_span_[(size_t) l]
+                                : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+        ram_total += core::ram_padded(spans[(size_t) l]);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     // the mapping reaches the model's own cards only: an offloaded encoder/drafter card visible after them is no
@@ -226,17 +227,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     host_devices.reserve(s_.gpus.cards.size());
     for (const auto& c : s_.gpus.cards) host_devices.push_back(c.device);
     const bool scoped = !host_devices.empty();
-    const bool all_devices = scoped ? host_devices.size() > 1 : !peers_.empty();
     const std::vector<int>* scope = scoped ? &host_devices : nullptr;
-    for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
-            err = s_.name + ": cannot allocate the RAM expert tier";
+    if (cover_ > 0) {
+        std::vector<int> layer_peers;
+        if (!peers_.empty()) {
+            layer_peers.reserve((size_t) n_layers_);
+            for (int l = 0; l < n_layers_; ++l) {
+                auto* peer = peer_for(l);
+                layer_peers.push_back(peer ? peer->device() : -1);
+            }
+        }
+        if (!core::RamAllocation::allocate_experts(ram_allocations_, spans, huge, layer_peers, err, scope)) {
+            err = s_.name + ": " + err;
             return false;
         }
-        ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        for (int l = 0; l < n_layers_; ++l) ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+    } else {
+        ram_allocations_.resize((size_t) n_layers_);
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
@@ -546,9 +553,6 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
     if (cover_ > 0) {
-        uint64_t host_pinned = 0;
-        for (const auto& a : ram_allocations_)
-            if (a.allocation_pinned()) host_pinned += a.capacity();
         if (ram_pins_.empty()) {
             ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         } else {
@@ -556,11 +560,25 @@ bool ExpertTier::land_ram(std::string& err) {
                 if (!ram_pins_[i].registered_bytes && ram_pins_[i].refused.empty())
                     ram_pins_[i] = core::pin_ram(ram_allocations_[i], {}, false);
         }
-        if (host_pinned)
-            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
-        int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
-        if (unpinned > 0)
+        uint64_t pinned = 0, total = 0;
+        int unpinned = 0, planned_pageable = 0;
+        for (size_t i = 0; i < ram_pins_.size(); ++i) {
+            total += ram_allocations_[i].capacity();
+            pinned += ram_pins_[i].registered_bytes;
+            if (!ram_pins_[i].registered_bytes) {
+                ++unpinned;
+                if (pin_calibration.calibrated && ram_allocations_[i].vmm_capped()) ++planned_pageable;
+            }
+        }
+        int device = -1;
+        (void) cudaGetDevice(&device);
+        basalt::log::info(s_.area.c_str(), "Expert RAM: CUDA%d pinned %.2f of %.2f GiB (%d/%d layers), unpinned %.2f GiB",
+                          device, pinned / 1073741824., total / 1073741824., n_layers_ - unpinned, n_layers_,
+                          (total - std::min(pinned, total)) / 1073741824.);
+        if (unpinned > 0 && unpinned == planned_pageable)
+            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers kept pageable by the pin limit.",
+                              unpinned, n_layers_);
+        else if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
@@ -853,6 +871,12 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
     if (slot < 0) return false;
+    // An ineligible peer must leave the spare and ownership untouched for the main-card claim.
+    const int peer_rank = (int) (slot - (int64_t) layer * homes_.peer);
+    const int peer_card = peer_card_of(layer, peer_rank);
+    if (peer_card < 0 || peer_card >= (int) peers_.size() ||
+        !ram_allocations_[(size_t) layer].can_copy_on(peers_[(size_t) peer_card]->device(), ram_pins_[(size_t) layer]))
+        return false;
     uint64_t on_main = ~0ull;
     const uint64_t need = blob_bytes_at(layer, e);
     const int32_t main_slot = oldest_slot(layer, /*homes_too=*/true, on_main, need);
@@ -875,11 +899,10 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const uint64_t in_bytes = blob_bytes_at(layer, e);
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
-    const int rank = (int) (slot - (int64_t) layer * homes_.peer);
-    const int32_t local = peer_local_of(layer, rank);
+    const int32_t local = peer_local_of(layer, peer_rank);
     peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
                            in_bytes, out_bytes});
-    peer_moves_.back().card = peer_card_of(layer, rank);
+    peer_moves_.back().card = peer_card;
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     return true;
