@@ -52,6 +52,7 @@ ExpertTier::~ExpertTier() {
         for (const auto& p : peers_) p->read_wait(e);
     }
     if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+    if (promotion_pin_) cudaFreeHost(promotion_pin_);
     if (out_stream_) cudaStreamSynchronize(out_stream_);
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
     for (cudaEvent_t e : events_) cudaEventDestroy(e);

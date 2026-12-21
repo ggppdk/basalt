@@ -88,6 +88,10 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   for future KV pages and return segments as those pages are needed. Otherwise the cache reserves future KV growth
   up front. The next prompt releases temporary copies. A fixed expert count, frozen placement or layer split
   disables this expansion.
+- **Pageable expert promotions** use two pinned host buffers when the main card holds only copies and some
+  RAM expert layers are unpinned. Each buffer fits the largest pageable layer's expert, up to 32 MiB.
+  When both are busy the tier skips the promotion. Staging never exchanges peer or main-card homes.
+  Frozen placement and layer split disable this path. The final tier log counts completed and skipped promotions.
 - **RAM:** the checkpoint blocks (`--prompt-cache` + 1 per slot, about 3 MB each) are allocated page-locked at start, with a
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file

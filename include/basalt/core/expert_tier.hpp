@@ -74,6 +74,7 @@ struct ExpertTierSpec {
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
+    bool stage_pageable_promotions = false;  ///< Allow RAM-backed copies through pinned host buffers.
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
     /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them
@@ -378,8 +379,7 @@ public:
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
-    /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
-    /// VRAM tier (side stream, off the token path, in pieces).
+    /// Queue admitted RAM misses for the copy stream. Pageable sources require a free staging buffer.
     void promote(int layer, const Lookup& lk);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
@@ -505,7 +505,7 @@ private:
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     struct Pending {
         int layer, expert, slot, event;
-        int out = -1, place = -1;
+        int out = -1, place = -1, stage = -1;
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.
@@ -607,7 +607,7 @@ private:
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false);
+                  bool later = false, int stage = -1);
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
@@ -713,6 +713,12 @@ private:
     bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
+    // A stage belongs to a single queued or pending copy until its completion event lands.
+    static constexpr int kPromotionStages = 2;
+    uint8_t* promotion_pin_ = nullptr;
+    size_t promotion_stride_ = 0;
+    bool promotion_busy_[kPromotionStages]{};
+    int64_t staged_landed_ = 0, staged_skipped_ = 0;
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
     std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)

@@ -644,6 +644,29 @@ bool ExpertTier::land_ram(std::string& err) {
         else if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
+        if (unpinned && s_.stage_pageable_promotions && !s_.diag_tier_frozen && homes_.main == 0) {
+            uint64_t stride = 0;
+            for (int l = 0; l < n_layers_; ++l)
+                if (!cuda_pinned(l)) stride = std::max(stride, s_.layers[(size_t) l].blob_bytes);
+            // Bound the optional staging allocation independently of the size of the RAM tier.
+            constexpr uint64_t limit = 64ull << 20;
+            if (stride && stride <= limit / kPromotionStages) {
+                void* buf = nullptr;
+                const cudaError_t ce = cudaHostAlloc(&buf, (size_t) stride * kPromotionStages, cudaHostAllocDefault);
+                if (ce == cudaSuccess) {
+                    promotion_pin_ = static_cast<uint8_t*>(buf);
+                    promotion_stride_ = (size_t) stride;
+                    basalt::log::info(s_.area.c_str(), "Pageable expert promotions: %d pinned buffers of %.2f MiB each",
+                                      kPromotionStages, stride / 1048576.);
+                } else if (ce == cudaErrorMemoryAllocation) {
+                    cudaGetLastError();
+                    basalt::log::warn(s_.area.c_str(), "Cannot pin promotion buffers, skipping pageable expert promotions");
+                } else {
+                    err = s_.name + ": promotion staging: " + cudaGetErrorString(ce);
+                    return false;
+                }
+            }
+        }
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
         std::vector<int> cards{-1};   // the main card is the current one

@@ -5,9 +5,11 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pin_calibration.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -146,6 +148,52 @@ int main() {
         spec.diag_tier_ram = kExperts;   // RAM can hold all experts. UMA keeps the first kSlots on device.
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
+        if (k == 1 && platform::kPreferHostVmm && platform::kBoundHostRegistration && core::vmm::host_granularity()) {
+            // A zero expert ceiling makes all three layers pageable without exhausting the driver.
+            auto staged = spec;
+            staged.stage_pageable_promotions = true;
+            core::ExpertTier copies(staged);
+            float* rows = nullptr;
+            CHECK(cudaHostAlloc((void**) &rows, 128 * kDim * sizeof(float), cudaHostAllocMapped) == cudaSuccess);
+            core::LoadPlan load;
+            std::string why;
+            const auto saved = core::pin_calibration;
+            core::pin_calibration.calibrated = true;
+            core::pin_calibration.peak = core::pin_calibration.reserve;
+            bool opened = copies.open({}, rows, load, why);
+            if (opened) {
+                core::Loader loader;
+                opened = loader.run(load, why) && copies.attach(why);
+            }
+            core::pin_calibration = saved;
+            CHECK(opened);
+            if (!opened) return 1;
+            const int32_t id = kExperts - 1;
+            auto queue = [&](int layer) {
+                core::ExpertTier::Lookup lk;
+                if (!copies.lookup(layer, &id, 1, lk, why)) return false;
+                copies.promote(layer, lk);
+                return true;
+            };
+            copies.begin_token(1);
+            for (int l = 0; l < kLayers; ++l) CHECK(queue(l));
+            copies.settle();
+            // The first two buffers were reserved before either transfer was issued.
+            CHECK(!copies.locate(2, id).dev);
+            copies.begin_token(1);
+            CHECK(queue(2));
+            copies.pump(-1, 1);
+            copies.settle();
+            std::vector<uint8_t> bytes(blob);
+            for (int l = 0; l < kLayers; ++l) {
+                const auto* dev = copies.locate(l, id).dev;
+                CHECK(dev);
+                if (!dev) continue;
+                CHECK(cudaMemcpy(bytes.data(), dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(std::memcmp(bytes.data(), data.data() + ((size_t) l * kExperts + id) * blob, blob) == 0);
+            }
+            cudaFreeHost(rows);
+        }
         auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
