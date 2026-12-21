@@ -60,6 +60,15 @@ void ExpertTier::apply(const PeerMove& m) {
         res_[base + m.in] = -1;
         if (!busy_[(size_t) ms] && owner_[(size_t) ms] == m.in) owner_[(size_t) ms] = -1;
     }
+    if (!lru_idx_.empty()) {
+        // The peer's former home replaces the incoming expert in both RAM sets.
+        if (lru_idx_[base + m.in] >= 0) {
+            std::swap(lru_idx_[base + m.in], lru_idx_[base + m.out]);
+        } else {
+            std::copy_n(&ram_idx_[base], n_expert_, &lru_idx_[base]);
+            ++lru_resets_;
+        }
+    }
 }
 
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
@@ -162,6 +171,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
+    const size_t base = (size_t) layer * n_expert_;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -176,7 +186,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             err = s_.name + ": router returned a bad expert id";
             return false;
         }
-        const size_t idx = (size_t) layer * n_expert_ + e;
+        const size_t idx = base + e;
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
@@ -195,6 +205,15 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
+            // Replay only CPU routes after the real I/O has started. Stamps already updated
+            // in this lookup belong to busy IDs, which neither policy can evict.
+            if (!lru_idx_.empty() && lru_idx_[idx] < 0) {
+                const int v = policy::pick_victim(&lru_idx_[base], &stamp_[base], n_expert_, ids, k);
+                if (v >= 0) {
+                    std::swap(lru_idx_[idx], lru_idx_[base + v]);
+                    ++lru_reads_;
+                }
+            }
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
             ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
@@ -480,6 +499,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
+    // land(layer) has completed all copies before lookup. A later VRAM eviction can
+    // still recover the expert from the immutable pack, even if its RAM slot was reused.
+    const int32_t* resident = lru_idx_.empty() ? nullptr : &res_[base];
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -499,8 +521,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k, resident);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+            if (resident && resident[v] >= 0) ++duplicate_evictions_;
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
         }

@@ -261,6 +261,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.diag_tier_vram = diag_tier_vram_;
     s.diag_tier_frozen = tiers_.diag_tier_frozen;
     s.stage_pageable_promotions = cards() == 1;
+    s.prefer_duplicate_eviction = cards() == 1;
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;

@@ -682,18 +682,20 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
-/// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
-    int best = -1;
+/// Reuse a RAM slot outside this lookup. Prefer a redundant copy when given the main card's
+/// landed slots. Within each group choose the oldest stamp, then the lowest expert ID.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                       const int32_t* resident = nullptr) {
+    int best = -1, duplicate = -1;
     for (int e = 0; e < n_expert; ++e) {
         if (idx[e] < 0) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        int& candidate = resident && resident[e] >= 0 ? duplicate : best;
+        if (candidate < 0 || stamp[e] < stamp[candidate]) candidate = e;
     }
-    return best;
+    return duplicate >= 0 ? duplicate : best;
 }
 
 }  // namespace basalt::core::policy

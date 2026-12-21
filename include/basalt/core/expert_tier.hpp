@@ -75,6 +75,7 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     bool stage_pageable_promotions = false;  ///< Allow RAM-backed copies through pinned host buffers.
+    bool prefer_duplicate_eviction = false;  ///< Refill RAM from the pack over main-card duplicates first.
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
     /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them
@@ -597,7 +598,7 @@ private:
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                            float* rows, bool reading);
-    /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
+    /// Gives file experts RAM slots outside `ids`, preferring redundant copies when enabled,
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
@@ -785,6 +786,9 @@ private:
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
+    // Same lookups and GPU placement, with the old RAM replacement order. No extra reads or weights.
+    std::vector<int32_t> lru_idx_;
+    int64_t duplicate_evictions_ = 0, lru_reads_ = 0, lru_resets_ = 0;
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card

@@ -92,6 +92,12 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   RAM expert layers are unpinned. Each buffer fits the largest pageable layer's expert, up to 32 MiB.
   When both are busy the tier skips the promotion. Staging never exchanges peer or main-card homes.
   Frozen placement and layer split disable this path. The final tier log counts completed and skipped promotions.
+- **RAM replacement** when experts spill to the pack and the main GPU holds only copies, a file read first
+  replaces the oldest RAM expert already available on the main GPU. Otherwise it replaces the oldest eligible
+  RAM expert. Neither policy evicts an expert selected by the current lookup. Frozen placement and layer split
+  retain ordinary LRU. The final tier log compares actual expert refills with a simulation of ordinary LRU on
+  the same routes and GPU placements. Positive `net avoided` means fewer refills. This counts experts, not
+  physical disk operations. A nonzero reset count means the simulation had to resync a layer after a peer move.
 - **RAM:** the checkpoint blocks (`--prompt-cache` + 1 per slot, about 3 MB each) are allocated page-locked at start, with a
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file

@@ -80,6 +80,10 @@ void ExpertTier::report(const char* tag) const {
     if (promotion_pin_)
         basalt::log::info(s_.area.c_str(), "TIER %s: pageable promotions landed %lld, skipped while buffers busy %lld",
                           tag, (long long) staged_landed_, (long long) staged_skipped_);
+    if (!lru_idx_.empty())
+        basalt::log::info(s_.area.c_str(), "TIER %s: RAM duplicate evictions %lld, expert reads %lld vs simulated LRU %lld, "
+                          "net avoided %lld, simulation resets %lld", tag, (long long) duplicate_evictions_,
+                          (long long) read_, (long long) lru_reads_, (long long) (lru_reads_ - read_), (long long) lru_resets_);
     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,

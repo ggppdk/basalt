@@ -176,6 +176,47 @@ int main() {
     CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
     int32_t none[3] = {-1, -1, -1};
     CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    {
+        // A VRAM-only expert has no reusable RAM slot. A pending copy has no resident slot.
+        int32_t resident[6] = {0, 1, -1, -1, 2, 3};
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, resident) == 0);
+        const int picks[] = {0, 0, 5};
+        CHECK(pick_victim(idx, st, 6, picks, 2, resident) == 5);
+        CHECK(pick_victim(idx, st, 6, picks, 3, resident) == 2);
+        resident[2] = 4;
+        resident[3] = 5;
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, resident) == 2);
+        CHECK(pick_victim(idx, st, 6, busy, 1, resident) == 3);
+        CHECK(pick_victim(none, st, 3, nullptr, 0, resident) == -1);
+        const int all[] = {0, 2, 3, 5};
+        CHECK(pick_victim(idx, st, 6, all, 4, resident) == -1);
+    }
+    {
+        // Expert 0 has a GPU copy, expert 1 is older but only in RAM. The GPU copy later
+        // disappears. Both policies must then be able to reload 0 from the file.
+        auto replay = [](bool prefer_duplicate) {
+            int32_t ram[] = {0, 1, -1, -1};
+            int32_t gpu[] = {0, -1, -1, -1};
+            uint64_t stamps[] = {2, 1, 0, 0};
+            int reads = 0;
+            uint64_t now = 2;
+            for (int id : {2, 1, 0, 1, 0}) {
+                if (gpu[id] < 0 && ram[id] < 0) {
+                    const int victim = pick_victim(ram, stamps, 4, &id, 1, prefer_duplicate ? gpu : nullptr);
+                    CHECK(victim >= 0);
+                    if (victim < 0) return -1;
+                    std::swap(ram[id], ram[victim]);
+                    ++reads;
+                }
+                stamps[id] = ++now;
+                if (id == 0) gpu[0] = -1;
+            }
+            CHECK(ram[0] >= 0 && ram[1] >= 0 && ram[0] != ram[1]);
+            return reads;
+        };
+        CHECK(replay(true) == 2);
+        CHECK(replay(false) == 3);
+    }
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time
