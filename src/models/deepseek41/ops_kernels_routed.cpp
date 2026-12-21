@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/trace.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -363,8 +364,28 @@ void KernelOps::await_ids(cudaStream_t st, int n_ids) {
 }
 
 // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
+#if BASALT_TRACE_NVTX
+namespace {
+// Register each label once. The payload is the model layer, including on early returns.
+struct RoutedRange {
+    RoutedRange(nvtxStringHandle_t name, int layer) {
+        auto a = core::trace::attrs(core::trace::Site::kGeneric, layer);
+        a.message.registered = name;
+        nvtxDomainRangePushEx(core::trace::domain(), &a);
+    }
+    ~RoutedRange() { nvtxDomainRangePop(core::trace::domain()); }
+};
+}
+#define DS41_RANGE(label) \
+    static const auto label##_name = nvtxDomainRegisterStringA(core::trace::domain(), "ds41." #label); \
+    RoutedRange label##_range(label##_name, il)
+#else
+#define DS41_RANGE(label) ((void) 0)
+#endif
+
 bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                 std::string& err) {
+    DS41_RANGE(routed);
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
@@ -400,7 +421,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (shared_out) await_ids(st, K);
     else core::window_sync::host_sync(st);
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+    {
+        DS41_RANGE(lookup);
+        if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+    }
     const int n_fetched = tier_->fetch(tl, lk);
     bool cpu = false, reading = false, on_peer = false;
     for (int k = 0; k < K; ++k) {
@@ -427,6 +451,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     core::JoinWord jw;
     CpuJoin join;
     if (cpu) {
+        DS41_RANGE(cpu_submit);
         tier_->start_cpu(tl, h_x_, lk, h_rows_);
         join.tier = tier_.get();
     }
@@ -625,27 +650,43 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         void* ctx = overlap_ctx_;
         overlap_fn_ = nullptr;
         overlap_ctx_ = nullptr;
+        DS41_RANGE(engram);
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
-    if (cpu) join.now();
+    if (cpu) {
+        DS41_RANGE(cpu_join);
+        join.now();
+    }
     if (reading) {
+        DS41_RANGE(reading_cpu);
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading) {
+        DS41_RANGE(promote);
+        tier_->promote(tl, lk);
+    }
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
-    if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
-    jw.raise();
+    if (!defer_peer_finish && peer) {
+        DS41_RANGE(peer_finish);
+        if (!peer->finish(nullptr, err)) return false;
+    }
+    {
+        DS41_RANGE(signal);
+        jw.raise();
+    }
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
     return overlap_ok;
 }
+
+#undef DS41_RANGE
 
 bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {
     auto W = [&](const char* s) { return m_.tensor(il, s); };
