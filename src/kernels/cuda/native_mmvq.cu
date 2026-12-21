@@ -119,10 +119,11 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        constexpr int rows = 2;
+        const unsigned blocks = unsigned((std::size_t(n_out) + rows - 1) / rows);
+        native_q5_k_mmvq_kernel<rows><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<1><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }

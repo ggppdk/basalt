@@ -140,14 +140,13 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
     return q5_q8_dot_impl(vl, vh, u, scm, bq5->dm, d8);
 }
 
-// The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
-// eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
-template<bool SmallK>
+// Pair short rows to reuse activation loads without keeping four rows of weights live.
+// The four-warp reduction within each row is independent of the row tile.
+template<int ROWS>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
-    constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);

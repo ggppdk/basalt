@@ -38,6 +38,7 @@
 // MMVQ_MMA=1 in the environment the sweeps above take it for their IQ4_XS case as well.
 //
 //     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -71,6 +72,8 @@ const Case CASES[] = {
     {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},          // Q80Block: half d
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
+    {"Q5_K short", 13, 1280, 32768, 256, 176, {0, 2}},
+    {"Q5_K tail", 13, 1792, 513, 256, 176, {0, 2}},
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
     {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
     {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
@@ -161,6 +164,34 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
         !ck(cudaMemcpy(b.data(), dsingle, ybytes, cudaMemcpyDeviceToHost), "read single"))
         return -1;
 
+    bool reference_ok = true;
+    if (c.type == 13 && T == 1 && basalt::kernels::native_mmvq_multi_exact()) {
+        std::vector<uint8_t> q(qcol);
+        if (!ck(cudaMemcpy(q.data(), xq, qcol, cudaMemcpyDeviceToHost), "read Q8_1")) return -1;
+        std::vector<double> activation(c.n_in);
+        for (int i = 0; i < c.n_in; ++i) {
+            const auto* block = q.data() + (i / 32) * 36;
+            uint16_t scale;
+            std::memcpy(&scale, block, 2);
+            activation[i] = double(basalt::fp16_to_fp32(scale)) * int8_t(block[4 + i % 32]);
+        }
+        double worst = 0, magnitude = 0;
+        for (int r = 0; r < c.n_out; ++r) {
+            double ref = 0;
+            for (int j = 0; j < c.n_in; j += 256) {
+                float values[256];
+                basalt::dequantize_q5_K(w.data() + ((std::size_t(r) * c.n_in + j) / 256) * 176, values);
+                for (int i = 0; i < 256; ++i) ref += double(values[i]) * activation[j + i];
+            }
+            float actual;
+            std::memcpy(&actual, &b[r], sizeof(actual));
+            reference_ok &= std::isfinite(actual);
+            worst = std::max(worst, std::fabs(actual - ref));
+            magnitude = std::max(magnitude, std::fabs(ref));
+        }
+        reference_ok &= worst <= 1e-4 * (magnitude + 1e-30);
+        std::printf("%s CPU reference max abs %.3e, relative to peak %.3e\n", c.name, worst, worst / (magnitude + 1e-30));
+    }
     long long diff = 0;
     nonfinite = 0;
     diff_finite = 0;
@@ -176,7 +207,7 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
         }
     }
     cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(dmulti); cudaFree(dsingle);
-    ran = true;
+    ran = reference_ok;
     return diff;
 }
 
