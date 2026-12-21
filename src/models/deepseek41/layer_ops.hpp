@@ -118,6 +118,8 @@ public:
     virtual void turn_restored() {}
     /// Forgets the conversation (a new sequence starts at position 0).
     virtual void reset() {}
+    /// The boundary between prompt workspaces and optional decode copies.
+    virtual void decode_phase(bool) {}
     /// Called once per token, or per window of `n_tokens`, before its layers run.
     virtual void begin_token(int64_t pos, int n_tokens = 1) { (void) pos; (void) n_tokens; }
     /// Uploads what the layers read from device memory for the `n_tokens` tokens at `pos` (positions and window bounds),

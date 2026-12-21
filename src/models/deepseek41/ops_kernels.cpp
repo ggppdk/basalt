@@ -339,6 +339,14 @@ bool KernelOps::batch_open(std::string& err) const {
     return batch_ != nullptr;
 }
 
+void KernelOps::decode_phase(bool decoding) {
+    growth_delay_ = decoding ? 2 : 0;
+    if (!decoding && tier_ && tier_->decode_expanded()) {
+        core::OnDevice here(dev_);
+        tier_->shrink();
+    }
+}
+
 bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) {
     core::OnDevice here(dev_);   // the sync and the tier's reclaim below stand on this card
     if (pos + T > ctx_) {
@@ -356,6 +364,12 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         tier_->grow();
     }
     if (!ensure_tier(err)) return false;
+    if (growth_delay_ && --growth_delay_ == 0) {
+        uint64_t future = fixed_.growth(1);
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (!pk_[(size_t) il].empty()) future += pk_[(size_t) il].growth(rows_of(il, ctx_));
+        if (!tier_->grow_decode(future, m_.kv_pool(card_).reservoir.free_bytes(), err)) return false;
+    }
     commit_window(pos, stream);
     if (T > 1) {
         win_pos0_ = pos;
@@ -407,6 +421,8 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             return false;
         }
     }
+    if (need && tier_ && tier_->decode_expanded() &&
+        !tier_->make_room_for_kv(need, pool.reservoir.free_bytes(), err)) return false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
@@ -425,6 +441,8 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             return true;
         }
         if (attempt == 0 && tier_) {
+            if (tier_->decode_expanded())
+                basalt::log::info("basalt deepseek41", "KV growth at %lld positions needs the decode extension", (long long) positions);
             cudaDeviceSynchronize();
             tier_->shrink();
             continue;

@@ -286,7 +286,7 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
 // Read-only; the same `layout_.off[i] < pos` rule `shrink` and `slots_after_shrink` select with.
 int64_t ExpertCache::seg_start_below(int64_t pos) const { return layout_.start_below(pos, mapped_segs_); }
 
-bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
+bool ExpertCache::shrink(int64_t keep_bytes, std::string& err, int64_t read_padding) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
@@ -301,7 +301,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     // The residency table follows the mapped prefix: a slot the shrink took holds no address any more, so it
     // cannot remain a hit for the token path (its caller also removes it from its own host table).
     auto retire = [&] {
-        live_slots_ = slots_within(mapped_bytes());
+        live_slots_ = slots_within(mapped_bytes() - read_padding);
         for (int32_t& slot : residency_)
             if (slot >= live_slots_) {
                 slot = kNotResident;

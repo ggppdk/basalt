@@ -78,6 +78,19 @@ int main() {
     // after a shrink the candidate is the new mapped end's own start, still below the old keep
     if (c.seg_start_below(c.mapped_bytes()) != cand - kSeg) return fail("the candidate after the shrink");
     c.close();
+
+    // A decode extension with a short last segment and slots ending on segment boundaries.
+    // The slot ending exactly at the new mapped end must retire to leave room for vector loads.
+    if (!c.open_sized({3*kBlob, 5*kBlob, 4*kBlob, 4*kBlob, kBlob}, 2, 8, err))
+        return fail("open decode slots", err);
+    c.set_segment_bytes(0);
+    if (!c.shrink(2*kSeg, err, c.kReadPast) || c.mapped_bytes() != 2*kSeg || c.slots() != 3)
+        return fail("first decode shrink", err);
+    if (!c.shrink(kSeg, err, c.kReadPast) || c.mapped_bytes() != kSeg || c.slots() != 1)
+        return fail("second decode shrink", err);
+    if (!c.shrink(0, err, c.kReadPast) || c.mapped_bytes() || c.slots())
+        return fail("last decode shrink", err);
+    c.close();
     std::puts("expert cache seg_start_below: the largest mapped start below pos, the kv_fit retry boundary");
     return 0;
 }

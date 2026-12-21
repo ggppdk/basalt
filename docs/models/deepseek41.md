@@ -81,6 +81,13 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   rest are read from the pack by the CPU. When RAM takes them all, the main card's slots copy the RAM tier's head instead. Either way
   the main card fills the rest of its memory with copies, down to what a short prompt needs. The start line
   `expert homes of 384 per layer: ...` gives the split.
+- **Decode copies:** with one session on a discrete GPU (including peer mode), a main card holding only copies
+  can add temporary expert slots after the first decode window. This uses an empty extension and leaves 512 MiB
+  of physical headroom above the configured reserve. When the driver exposes a separate process budget, the
+  cache also leaves 256 MiB above the reserve in that budget. With virtual memory support the copies borrow space
+  for future KV pages and return segments as those pages are needed. Otherwise the cache reserves future KV growth
+  up front. The next prompt releases temporary copies. A fixed expert count, frozen placement or layer split
+  disables this expansion.
 - **RAM:** the checkpoint blocks (`--prompt-cache` + 1 per slot, about 3 MB each) are allocated page-locked at start, with a
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file

@@ -119,6 +119,7 @@ void Session::end_prompt() {
         prefill_->cancel_ahead();
         close_prompt_path();
     }
+    if (!split_ && m_.sessions() == 1 && ops_) ops_->decode_phase(true);
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
@@ -156,6 +157,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         return true;
     };
     if (!vis_) {
+        if (ops_) ops_->decode_phase(false);
         release_short_prompt();
         cudaStreamSynchronize(stream_on(0));
         vis_borrowed_ = true;
@@ -405,6 +407,7 @@ bool Session::open_prompt_path(int n_tokens) {
 }
 
 void Session::settle_tier() {
+    if (ops_) ops_->decode_phase(false);
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

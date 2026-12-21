@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_plan_test.cpp - the prompt chunk choice and the cache give-back rule (host only).
 #include "models/deepseek41/prefill_plan.hpp"
+#include "basalt/core/decode_slots.hpp"
 
 #include <cstdio>
 
@@ -87,6 +88,54 @@ static void early_experts() {
 
 int main() {
     early_experts();
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        using basalt::core::policy::decode_room;
+        using basalt::core::policy::decode_keep_bytes;
+        // Runtime and physical free memory have different floors. Future pages can be loaned,
+        // but the next mapping must fit above both floors and the configured reserve.
+        CHECK(decode_room(1414, 2179, 256, 512, 0, 460, 0) == 698);
+        CHECK(decode_room(1414, 2179, 256, 512, 0, 0, 0) == 1158);
+        CHECK(decode_room(1414, 2179, 256, 512, 128, 0, 0) == 1030);
+        CHECK(decode_room(260, 1000, 256, 512, 0, 32, 0) == -28);
+        CHECK(decode_room(260, 1000, 256, 512, 0, 32, 32) == 4);
+        CHECK(decode_room(260, 1000, 256, 512, 0, 32, 40) == 4);
+        CHECK(decode_room(900, 506, 256, 512, 0, 32, 12) == -26);
+        CHECK(decode_keep_bytes(1158, 8, 0) == 1158);
+        CHECK(decode_keep_bytes(1158, 8, 28) == 1128);
+        CHECK(decode_keep_bytes(1128, 8, 1) == 1120);
+        CHECK(decode_keep_bytes(1120, 8, 1121) == 0);
+        CHECK(decode_keep_bytes(1120, 0, 12) == 0);
+        std::vector<int64_t> sizes;
+        auto plan = [&](int free_mib, int reserve, int kv) {
+            const auto room = decode_room(free_mib, free_mib, 512, 512, reserve, kv, 0);
+            return basalt::core::policy::decode_slots(std::max<int64_t>(0, room) * MiB,
+                4096, 40, 384, [](int l) { return l == 39 ? 30 : 27; }, [](int) { return 8ull << 20; }, sizes);
+        };
+        auto lo = plan(800, 0, 0);
+        CHECK(sizes.size() == 35 && lo.size() == 41 && lo.back() == 35);
+        CHECK(lo[39] == 34 && lo[40] == 35);
+        lo = plan(400, 0, 0);
+        CHECK(lo.empty() && sizes.empty());
+        plan(800, 64, 128);
+        CHECK(sizes.size() == 11);
+        plan(800, 256, 64);
+        CHECK(sizes.empty());
+        plan(520, 0, 0);
+        CHECK(sizes.empty());   // read-past padding crosses the allocation boundary
+        plan(522, 0, 0);
+        CHECK(sizes.size() == 1);
+        lo = basalt::core::policy::decode_slots(100 * MiB, 4096, 3, 4,
+            [](int l) { return l + 2; }, [](int l) { return (l + 1) * MiB; }, sizes);
+        CHECK((lo == std::vector<int64_t>{0, 2, 3, 3}));
+        CHECK((sizes == std::vector<int64_t>{MiB, MiB, 2 * MiB}));
+        basalt::core::policy::clip_decode_slots(lo, 2);
+        CHECK((lo == std::vector<int64_t>{0, 2, 2, 2}));
+        basalt::core::policy::clip_decode_slots(lo, 1);
+        CHECK((lo == std::vector<int64_t>{0, 1, 1, 1}));
+        basalt::core::policy::clip_decode_slots(lo, 0);
+        CHECK((lo == std::vector<int64_t>{0, 0, 0, 0}));
+    }
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.

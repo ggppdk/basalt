@@ -176,7 +176,8 @@ public:
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
-    bool shrink(int64_t keep_bytes, std::string& err);
+    /// With read padding, exclude any final slot whose vector loads could cross the mapped end.
+    bool shrink(int64_t keep_bytes, std::string& err, int64_t read_padding = 0);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
     /// The largest segment start below `pos` among the segments mapped now (the last mapped segment's own
