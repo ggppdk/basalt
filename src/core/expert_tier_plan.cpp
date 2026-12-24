@@ -2,6 +2,7 @@
 // gives back, and the regrowth.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/decode_slots.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -372,8 +373,12 @@ void ExpertTier::shrink_ext(int64_t keep_bytes) {
 }
 
 void ExpertTier::lend_all() {
+    diagnostic_log("lend_all_begin", false);
     shrink();
-    if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
+    if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) {
+        diagnostic_log("lend_all_skip", false);
+        return;
+    }
     settle();
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     std::fill(res_.begin(), res_.end(), -1);
@@ -389,6 +394,7 @@ void ExpertTier::lend_all() {
     lent_bytes_ = 0;
     cache_.close();
     close_fetch_scratch();
+    diagnostic_log("lend_all_end", false);
 }
 
 bool ExpertTier::reopen_base(int64_t n, std::string& err) {
@@ -690,12 +696,22 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
 }
 
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+    diagnostic_log("lend_begin", false);
+    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) {
+        diagnostic_log("lend_skip", false);
+        return false;
+    }
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    if (!core::device_memory(-1, free_b, total_b, why)) {
+        diagnostic_log("lend_query_failed", false);
+        return false;
+    }
     free_b += lent_bytes_;
-    if (free_b >= bytes + free_floor_) return true;
+    if (free_b >= bytes + free_floor_) {
+        diagnostic_log("lend_already_free", false);
+        return true;
+    }
     return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
 }
 
@@ -708,9 +724,17 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
+        if (more >= mapped || seg <= 0) {
+            diagnostic_log("lend_refused", false);
+            return false;
+        }
         keep_b = (mapped - more) / seg * seg;
     }
+    if (diagnostics().prefill_memory)
+        basalt::log::info(s_.area.c_str(),
+                          "PREFILL-DIAG lend_miss miss=%.3fMiB mapped=%.3fMiB beside=%.3fMiB keep=%.3fMiB",
+                          (double) miss / 1048576.0, (double) mapped / 1048576.0,
+                          (double) beside / 1048576.0, (double) keep_b / 1048576.0);
     std::vector<int64_t> keep((size_t) n_layers_);
     const int64_t kept_slots = cache_.slots_within(keep_b);
     for (int l = 0; l < n_layers_; ++l) {
@@ -736,12 +760,14 @@ bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int 
         count_live();
         if (!ok) {
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not lend its slots: %s", e.c_str());
+            diagnostic_log("lend_shrink_failed", false);
             return false;
         }
     }
     const int64_t now = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
                       (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
+    diagnostic_log("lend_end", false);
     return true;
 }
 
@@ -765,12 +791,14 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+    diagnostic_log("reclaim_begin", false);
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (lent_bytes_) {
         lent_bytes_ = 0;
         count_live();
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        diagnostic_log("reclaim_lent", false);
         return true;
     }
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
@@ -799,6 +827,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
         if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        diagnostic_log("reclaim_partial", false);
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -816,6 +845,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     }
     if (lent_per_layer_ == 0) {
         open_fetch_scratch(/*after_reclaim=*/true);
+        diagnostic_log("reclaim_open", false);
         return true;
     }
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
@@ -840,6 +870,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     if (n < want)
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
+    diagnostic_log("reclaim_end", false);
     return true;
 }
 
@@ -1011,20 +1042,30 @@ bool ExpertTier::trim_decode(int64_t deficit, std::string& err) {
 }
 
 bool ExpertTier::make_room_for_kv(uint64_t growth, uint64_t held, std::string& err) {
-    if (!decode_expanded() || growth <= held) return true;
+    diagnostic_log("kv_room_begin", false);
+    if (!decode_expanded() || growth <= held) {
+        diagnostic_log("kv_room_unchanged", false);
+        return true;
+    }
     DecodeMemory mem;
     if (!mem.read(err)) return false;
     const int64_t room = mem.room(free_floor_, growth, held);
     if (room >= 0) return true;
     basalt::log::info(s_.area.c_str(), "KV growth needs %.1f MiB, returning at least %.1f MiB from decode copies",
                       (growth - held) / kMiBDecode, -room / kMiBDecode);
-    return trim_decode(-room, err);
+    const bool ok = trim_decode(-room, err);
+    diagnostic_log(ok ? "kv_room_trimmed" : "kv_room_failed", false);
+    return ok;
 }
 
 // One measurement after a decode window, outside graph capture. Leave exact plans, permanent
 // homes and occupied extensions alone. The regular eviction policy fills the empty slots on demand.
 bool ExpertTier::grow_decode(uint64_t future_kv, uint64_t held_kv, std::string& err) {
-    if (decode_expanded() || frozen() || cap_per_layer_ >= 0 || current_device_integrated()) return true;
+    diagnostic_log("decode_growth_begin", false);
+    if (decode_expanded() || frozen() || cap_per_layer_ >= 0 || current_device_integrated()) {
+        diagnostic_log("decode_growth_skip", false);
+        return true;
+    }
     if (homes_.main || ext_n_ || ext_.slots() || !cache_.valid() || lent_bytes_ || lent_per_layer_ ||
         live_base() != base_slots() || per_layer_ < planned_per_layer_ || per_layer_ >= n_expert_) {
         basalt::log::info(s_.area.c_str(), "decode cache unchanged: %lld live slots, %lld base, %lld planned extra per layer, %d homes",
@@ -1087,6 +1128,7 @@ bool ExpertTier::grow_decode(uint64_t future_kv, uint64_t held_kv, std::string& 
                       (long long) base_slots(), (long long) ext_.slots(), (long long) slots(),
                       ext_.mapped_bytes() / kMiBDecode, borrowed / kMiBDecode,
                       mem.runtime / kMiBDecode, mem.physical / kMiBDecode);
+    diagnostic_log("decode_growth_end", false);
     return true;
 }
 

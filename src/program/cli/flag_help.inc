@@ -300,6 +300,7 @@
 "                       to keep all experts resident when possible and adjust for disk spill otherwise.\n"
 "  --reuse-pin-calibration  Windows server: reuse a matching expert pin measurement (default false)\n"
 "  --pin-ram-reserve-mib N  Windows server: MiB to subtract from the measured peak for pinned expert RAM (default 1536)\n"
+"  --diag-prefill-memory  log prompt memory, expert-tier lending and host-stage diagnostics (off by default)\n"
 "  --image FILE         a picture for the one-shot prompt: its embedding block goes before the prompt\n"
 "                       token at --image-at N (every --image needs one; they rise and stay inside the prompt)\n"
 "  --image-at N         the prompt index of the --image before it\n"

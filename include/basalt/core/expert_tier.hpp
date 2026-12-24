@@ -482,6 +482,8 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
+    /// Read-only prompt diagnostics, enabled by --diag-prefill-memory. No synchronization or residency changes.
+    void diagnostic_log(const char* stage, bool layers = false) const;
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
