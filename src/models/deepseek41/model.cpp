@@ -869,6 +869,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+        shared_tier_[c].tier->diagnostic_log("startup", true);
     }
     // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
     // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.

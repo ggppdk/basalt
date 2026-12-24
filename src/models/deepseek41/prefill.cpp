@@ -13,6 +13,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/deepseek41/prefill.hpp"
+#include "models/deepseek41/prefill_diagnostics.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
@@ -661,6 +662,7 @@ private:
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
                const int32_t* next, int next_T, const std::function<void(int)>& live) {
+        prefill_diag::HostTimer chunk_timer("chunk", 0, pos0);
         const size_t n = (size_t) g_.n_embd;
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
@@ -782,6 +784,7 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
+            prefill_diag::HostTimer layer_timer("layer", il, pos0);
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
@@ -834,14 +837,18 @@ private:
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
             if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
-                return fail(err);
+            {
+                prefill_diag::HostTimer attention_timer("attention", il, pos0);
+                if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+                    return fail(err);
+            }
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
                 hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
 
                 // FFN sublayer
+                prefill_diag::HostTimer ffn_timer("ffn", il, pos0);
                 float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
                 hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
                                 wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
@@ -881,7 +888,13 @@ private:
         }
         for (int c = 0; c < nc_; ++c) {
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
+            if (prefill_diag::enabled()) {
+                core::OnDevice diag_device(dev_[c]);
+                prefill_diag::log_memory(dev_[c], "chunk_wait");
+                if (core::ExpertTier* t = m_.shared_tier(c).tier.get()) t->diagnostic_log("chunk_wait", true);
+            }
             DS_CUDA(cudaStreamSynchronize(st_[c]));
+            if (prefill_diag::enabled()) prefill_diag::log_memory(dev_[c], "chunk_end");
         }
         core::progress_at("deepseek41 prefill: finishing chunk from token", pos0);
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {

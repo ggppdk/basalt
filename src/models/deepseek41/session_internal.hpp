@@ -268,6 +268,7 @@ protected:
 public:
 private:
     // session_prompt.cpp
+    void diag_tier(int card, const char* stage, bool layers = false);
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);

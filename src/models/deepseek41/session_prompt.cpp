@@ -1,12 +1,15 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
 
+#include "models/deepseek41/prefill_diagnostics.hpp"
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
+    for (int c = 0; c < nc_; ++c) diag_tier(c, "prompt_entry", r.pos == 0);
     {
         std::string fe;
         if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
@@ -23,6 +26,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
         const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
+        if (prefill_diag::enabled())
+            basalt::log::info("basalt deepseek41", "PREFILL-DIAG prompt_plan pos=%lld n=%d total=%d plan=%d",
+                              (long long) r.pos, r.n_tokens, r.total_tokens, plan_tokens);
         reopen_plan_ = 0;
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
@@ -37,10 +43,22 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "prompt_open", false);
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (!kept && plan_tokens >= kLendTierTokens) {
+                const uint64_t need_bytes = prefill_lend_bytes(plan_tokens);
+                if (prefill_diag::enabled())
+                    basalt::log::info("basalt deepseek41", "PREFILL-DIAG loan_request plan=%d need=%.3fMiB",
+                                      plan_tokens, prefill_diag::mib(need_bytes));
+                for (int c = 0; c < nc_; ++c) diag_tier(c, "loan_request", false);
+                lend_tiers(need_bytes);
+                for (int c = 0; c < nc_; ++c) diag_tier(c, "loan_result", true);
+            }
             // the caches take their memory before the prompt workspaces do
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "kv_before", false);
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "kv_after", true);
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "workspace_before", false);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -68,8 +86,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
-                return prompt_failed(err);
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "steady_prefill", true);
+            {
+                prefill_diag::HostTimer run_timer("run", 0, r.pos);
+                if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+                    return prompt_failed(err);
+            }
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "prefill_end", true);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
@@ -100,6 +123,7 @@ model::Result Session::prepare() {
         if (op_[(size_t) c] && !op_[(size_t) c]->ensure_staging(e)) return {model::Status::Error, e};
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
+    for (int c = 0; c < nc_; ++c) diag_tier(c, "prepare", true);
     return {};
 }
 
@@ -300,6 +324,19 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
+    if (prefill_diag::enabled()) {
+        if (fit.chunk > 0)
+            basalt::log::info("basalt deepseek41",
+                              "PREFILL-DIAG workspace_plan plan=%d chunk=%d free=%.3fMiB margin=%.3fMiB "
+                              "workspace=%.3fMiB chunk_bytes=%.3fMiB ahead=%.3fMiB",
+                              plan_t, fit.chunk, prefill_diag::mib(free_b), prefill_diag::mib(margin),
+                              prefill_diag::mib(prefillp::workspace_bytes(d, fit.chunk)),
+                              prefill_diag::mib(prefillp::chunk_bytes(d, fit.chunk, plan_t)),
+                              prefill_diag::mib(prefillp::ahead_bytes(d)));
+        else
+            basalt::log::info("basalt deepseek41", "PREFILL-DIAG workspace_plan_failed free=%.3fMiB margin=%.3fMiB %s",
+                              prefill_diag::mib(free_b), prefill_diag::mib(margin), fit.error.c_str());
+    }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
@@ -310,18 +347,28 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
         const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        if (prefill_diag::enabled())
+            basalt::log::info("basalt deepseek41", "PREFILL-DIAG workspace_attempt cap=%d after=%.3fMiB allocated=%d",
+                              cap, prefill_diag::mib(after), prefill_ != nullptr ? 1 : 0);
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            if (prefill_diag::enabled())
+                basalt::log::info("basalt deepseek41",
+                                  "PREFILL-DIAG workspace_fit card=%d cap=%d free=%.3fMiB after=%.3fMiB ok=%d",
+                                  c, cap, prefill_diag::mib(f), prefill_diag::mib(after), fits ? 1 : 0);
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
             if (short_prompt_) holder = this;
+            for (int c = 0; c < nc_; ++c) diag_tier(c, "workspace_ready", true);
             return true;
         }
         prefill_.reset();
+        if (prefill_diag::enabled())
+            basalt::log::info("basalt deepseek41", "PREFILL-DIAG workspace_retry cap=%d error=%s", cap, e.c_str());
         if (!e.empty()) err = e;
         if (retained) return false;
     }
@@ -344,8 +391,14 @@ void Session::lend_tiers(uint64_t need_bytes) {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+            if (need_bytes > 0 && t->partial_lend()) {
+                const bool ok = t->lend(need_bytes);
+                t->diagnostic_log(ok ? "loan_partial" : "loan_partial_failed", false);
+                if (ok) continue;
+            }
+            t->diagnostic_log("loan_full_begin", false);
             t->lend_all();
+            t->diagnostic_log("loan_full_end", true);
         }
     }
 }
@@ -365,6 +418,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
     short_prompt_ = false;
+    for (int c = 0; c < nc_; ++c) diag_tier(c, "reclaim_begin", false);
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -377,6 +431,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->grow_finish();
     }
+    for (int c = 0; c < nc_; ++c) diag_tier(c, "reclaim_end", true);
     return {status, err};
 }
 
@@ -448,6 +503,7 @@ void Session::close_prompt_path(bool reset_prompt) {
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
+    for (int c = 0; c < nc_; ++c) diag_tier(c, "reclaim_begin", false);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
@@ -460,6 +516,7 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->grow_finish();
     }
+    for (int c = 0; c < nc_; ++c) diag_tier(c, "reclaim_end", true);
 }
 
 // A chunk hands the drafter the target features of its last rows: the window a draft after it attends. Each card

@@ -192,7 +192,7 @@ private:
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
     void stop_prefetch();
-    void prefetch_loop(int nl);
+    void prefetch_loop(int nl, int chunk);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
@@ -242,6 +242,7 @@ private:
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
+    int diag_chunk_ = 0;                            // prompt chunk number for opt-in read accounting
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;

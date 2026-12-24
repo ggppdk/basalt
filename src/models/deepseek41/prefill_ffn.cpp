@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "models/deepseek41/prefill_diagnostics.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -208,11 +209,17 @@ bool PrefillFfnImpl::init(std::string& err) {
             stq_peers_[c] = std::move(sp);
         }
     }
+    if (prefill_diag::enabled()) {
+        prefill_diag::log_memory(device_, "ffn_init");
+        if (tier_) tier_->diagnostic_log("ffn_init", true);
+    }
     return true;
 }
 
 void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     core::OnDevice here(device_);
+    if (prefill_diag::enabled()) ++diag_chunk_;
+    prefill_diag::HostTimer ids_timer("ids", 0, (int64_t) tokens.size());
     if (ids_staged_layer_ >= 0) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
@@ -232,6 +239,11 @@ static bool stage_ok(cudaError_t rc, std::string& err) {
 bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
+    prefill_diag::HostTimer ids_timer("ids", il, T);
+    if (prefill_diag::enabled())
+        basalt::log::info("basalt deepseek41", "PREFILL-DIAG ids_request layer=%d tokens=%d bytes=%.3fMiB staged=%d",
+                          il, T, prefill_diag::mib((size_t) T * (size_t) g_.n_used * sizeof(*ids)),
+                          ids_staged_layer_ >= 0 ? 1 : 0);
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
     ids_staged_layer_ = -1;
     ids_x_f16_ready_ = false;
@@ -306,6 +318,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const int K = g_.n_used;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     cudaStream_t st = (cudaStream_t) stream;
+    prefill_diag::HostTimer routed_timer("ffn_routed", il, T);
     if (!tier_ && !tier_tried_) {
         tier_tried_ = true;
         std::string terr;
@@ -356,6 +369,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
 
     const bool zero_copy = direct_weights(el, g_);
+    if (prefill_diag::enabled())
+        basalt::log::info("basalt deepseek41", "PREFILL-DIAG routed_plan layer=%d tokens=%d used=%zu ahead=%d zero_copy=%d",
+                          il, T, used.size(), ahead_ ? 1 : 0, zero_copy ? 1 : 0);
     const bool early = il == early_layer_;
     early_layer_ = -1;
     const int tl = il - tier_lo_;
@@ -418,20 +434,35 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             B.h_w_dn[q] = dst + L.down_off;
         }
         if (!from_file.empty()) {
+            const bool record_reads = prefill_diag::enabled();
+            prefill_diag::ReadStats read_stats;
+            const auto read_group_start = record_reads ? core::trace::Clock::now()
+                                                       : core::trace::Clock::time_point{};
             std::atomic<bool> read_ok{true};
             std::atomic<size_t> next{0};
-            auto worker = [&] {
+            const int workers = std::min<int>(kReadThreads, (int) from_file.size());
+            std::vector<prefill_diag::ReadStats> local;
+            if (record_reads) local.resize((size_t) workers);
+            auto worker = [&](int id) {
+                prefill_diag::ReadStats* const stats = record_reads ? &local[(size_t) id] : &read_stats;
                 for (size_t i; (i = next.fetch_add(1)) < from_file.size();) {
                     const int q = from_file[i];
                     const int e = used[b0 + (size_t) q];
                     const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
+                    bool ok = false;
+                    prefill_diag::ReadTimer read_timer(*stats, L.bytes, read_group_start, ok);
+                    ok = platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off);
+                    if (!ok) read_ok = false;
                 }
             };
             std::vector<std::thread> th;
-            for (int i = 1; i < std::min<int>(kReadThreads, (int) from_file.size()); ++i) th.emplace_back(worker);
-            worker();
+            for (int i = 1; i < workers; ++i) th.emplace_back([&, i] { worker(i); });
+            worker(0);
             for (std::thread& t : th) t.join();
+            if (record_reads) {
+                for (const auto& stats : local) read_stats.merge(stats);
+                read_stats.log("direct", il, diag_chunk_, read_group_start);
+            }
             if (!read_ok) {
                 err = "deepseek41: short read of an expert blob";
                 return false;

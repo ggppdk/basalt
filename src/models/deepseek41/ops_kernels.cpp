@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/adapter/apply.hpp"
+#include "models/deepseek41/prefill_diagnostics.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
 
@@ -401,31 +402,47 @@ bool KernelOps::attention_window(int il, int T, const float* x, float* out, void
 // prompt read does, and stage_token takes back what is left.
 bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
     pool_short_ = false;
-    if (positions <= backed_positions_) return true;
+    if (positions <= backed_positions_) {
+        if (prefill_diag::enabled())
+            basalt::log::info("basalt deepseek41", "PREFILL-DIAG kv_unchanged positions=%lld backed=%lld",
+                              (long long) positions, (long long) backed_positions_);
+        return true;
+    }
     if (positions > ctx_) {
         err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
         return false;
     }
     core::OnDevice here(dev_);   // the mappings and the tier's slots are the card's own
+    if (prefill_diag::enabled()) {
+        prefill_diag::log_memory(dev_, "kv_begin");
+        if (tier_) tier_->diagnostic_log("kv_begin", false);
+    }
     core::SharedKvPool& pool = m_.kv_pool(card_);
-    uint64_t need = 0;
+    uint64_t need = 0, pool_free = 0;
     {
         need = fixed_.growth(1);
         for (int il = 0; il < g_.n_layers; ++il)
             if (!pk_[(size_t) il].empty()) need += pk_[(size_t) il].growth(rows_of(il, positions));
         const std::lock_guard<std::mutex> lk(pool.mu);
-        if (need > pool.pool.free()) {
+        pool_free = pool.pool.free();
+        if (need > pool_free) {
             pool_short_ = true;
             err = "deepseek41: the KV pool has no room for " + std::to_string(positions) + " positions in this session (" +
                   std::to_string(pool.pool.free() >> 20) + " MiB free, " + std::to_string(need >> 20) + " MiB needed)";
             return false;
         }
     }
+    if (prefill_diag::enabled())
+        basalt::log::info("basalt deepseek41",
+                          "PREFILL-DIAG kv_need positions=%lld growth=%.3fMiB pool_free=%.3fMiB backing=%.3fMiB held=%.3fMiB",
+                          (long long) positions, prefill_diag::mib(need), prefill_diag::mib(pool_free),
+                          prefill_diag::mib(kv_backing()), prefill_diag::mib(kv_pool_held()));
     if (need && tier_ && tier_->decode_expanded() &&
         !tier_->make_room_for_kv(need, pool.reservoir.free_bytes(), err)) return false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
+        if (prefill_diag::enabled() && tier_) tier_->diagnostic_log("kv_attempt", false);
         const uint64_t keep = tier_ ? tier_->free_floor() : 0;
         if (fixed_.backed() < 1) {
             bool refused = false;
@@ -438,6 +455,10 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         }
         if (ok) {
             backed_positions_ = positions;
+            if (prefill_diag::enabled()) {
+                prefill_diag::log_memory(dev_, "kv_after");
+                if (tier_) tier_->diagnostic_log("kv_after", true);
+            }
             return true;
         }
         if (attempt == 0 && tier_) {
@@ -445,6 +466,7 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
                 basalt::log::info("basalt deepseek41", "KV growth at %lld positions needs the decode extension", (long long) positions);
             cudaDeviceSynchronize();
             tier_->shrink();
+            tier_->diagnostic_log("kv_shrink", false);
             continue;
         }
         if (attempt == 1 && tier_ && tier_->partial_lend() && need > 0) {
@@ -458,11 +480,13 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
                 }
                 continue;
             }
+            tier_->diagnostic_log("kv_lend", false);
         }
         if (attempt <= 2 && tier_) {
             const int64_t before = tier_->slots();
             cudaDeviceSynchronize();
             tier_->lend_all();
+            tier_->diagnostic_log("kv_lend_all", false);
             if (tier_->slots() < before) {   // a prompt path that lent the tier on purpose keeps it
                 lent_here_ = true;
                 basalt::log::warn("basalt deepseek41", "the compressed caches took the VRAM tier's slots at %lld positions",
@@ -473,6 +497,9 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         }
         err = "deepseek41: not enough free device memory for a context of " + std::to_string(positions) +
               " tokens (" + e + "); a smaller --max-context leaves more for the expert tier";
+        if (prefill_diag::enabled())
+            basalt::log::info("basalt deepseek41", "PREFILL-DIAG kv_failed positions=%lld error=%s",
+                              (long long) positions, err.c_str());
         return false;
     }
     return false;

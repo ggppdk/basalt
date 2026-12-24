@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn_ahead.cpp - PrefillFfnImpl peer share, expert read-ahead and the prefetch loop.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "models/deepseek41/prefill_diagnostics.hpp"
 #include "basalt/ggml/ggml.h"
 
 namespace basalt::models::deepseek41 {
@@ -280,6 +281,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
 
 // The rows of the CPU and the second card join the others'.
 bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
+    prefill_diag::HostTimer join_timer("join", s.layer, 0);
     s.join();
     if (s.peer) {
         s.peer = false;
@@ -329,6 +331,7 @@ void PrefillFfnImpl::plan_peer() {
 // the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
 // out of it is done. The card's layers, in its order: l is the tier's index too.
 bool PrefillFfnImpl::start_ahead() {
+    prefill_diag::HostTimer ahead_timer("ahead_start", tier_lo_, 0);
     const int nl = run_layers_;
     plan_peer();
     pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
@@ -359,9 +362,12 @@ bool PrefillFfnImpl::start_ahead() {
     issued_ = consumed_ = 0;
     if (pf_base_.back() > 0) {
         pf_on_ = true;
-        pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+        pf_th_ = std::thread([this, chunk = diag_chunk_] { prefetch_loop(run_layers_, chunk); });
     }
     prepare_peer(tier_lo_);
+    if (prefill_diag::enabled())
+        basalt::log::info("basalt deepseek41", "PREFILL-DIAG ahead_start layers=%d file_experts=%lld ahead=%.3fMiB",
+                          nl, (long long) pf_base_.back(), prefill_diag::mib(prefillp::ahead_bytes(m_.prompt_dims())));
     return true;
 }
 
@@ -428,6 +434,7 @@ bool PrefillFfnImpl::ahead_buffers() {
 bool PrefillFfnImpl::issue_next(std::string& err) {
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
     const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
+    prefill_diag::HostTimer stage_timer("stage", l, issued_);
     Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
@@ -495,6 +502,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
 // computes its share beside them.
 bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                                   std::string& err, cudaEvent_t input_ready) {
+    prefill_diag::HostTimer ahead_timer("ffn_ahead", il, T);
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, NE = g_.n_expert;
     const int G = (NE + kStageExperts - 1) / kStageExperts;
@@ -655,7 +663,7 @@ void PrefillFfnImpl::stop_prefetch() {
     pf_on_ = false;
 }
 
-void PrefillFfnImpl::prefetch_loop(int nl) {
+void PrefillFfnImpl::prefetch_loop(int nl, int chunk) {
     for (int l = 0; l < nl; ++l) {
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const std::vector<int>& list = pf_list_[(size_t) l];
@@ -670,18 +678,33 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             }
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);
             auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
+            const bool record_reads = prefill_diag::enabled();
+            prefill_diag::ReadStats read_stats;
+            const auto read_group_start = record_reads ? core::trace::Clock::now()
+                                                       : core::trace::Clock::time_point{};
             std::atomic<bool> ok{true};
             std::atomic<size_t> next{i0};
-            auto worker = [&] {
+            const int workers = std::min<int>(kReadThreads, (int) (i1 - i0));
+            std::vector<prefill_diag::ReadStats> local;
+            if (record_reads) local.resize((size_t) workers);
+            auto worker = [&](int id) {
+                prefill_diag::ReadStats* const stats = record_reads ? &local[(size_t) id] : &read_stats;
                 for (size_t i; (i = next.fetch_add(1)) < i1;) {
                     const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
+                    bool read_ok = false;
+                    prefill_diag::ReadTimer read_timer(*stats, el.blob_bytes, read_group_start, read_ok);
+                    read_ok = platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off);
+                    if (!read_ok) ok = false;
                 }
             };
             std::vector<std::thread> th;
-            for (int i = 1; i < std::min<int>(kReadThreads, (int) (i1 - i0)); ++i) th.emplace_back(worker);
-            worker();
+            for (int i = 1; i < workers; ++i) th.emplace_back([&, i] { worker(i); });
+            worker(0);
             for (std::thread& t : th) t.join();
+            if (record_reads) {
+                for (const auto& stats : local) read_stats.merge(stats);
+                read_stats.log("ahead", tier_lo_ + l, chunk, read_group_start);
+            }
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (!ok) pf_failed_ = true;
             pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;
